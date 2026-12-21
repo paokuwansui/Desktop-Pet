@@ -26,6 +26,7 @@ from PyQt6.QtGui import (
     QFont,
     QFontMetrics,
     QGuiApplication,
+    QImage,
     QLinearGradient,
     QMouseEvent,
     QPainter,
@@ -1060,6 +1061,9 @@ class PetWindow(QWidget):
     """Transparent, frameless window that displays the pet image."""
 
     BASE_SIZE = 290
+    SWAY_DEGREES = 5.0
+    FLOAT_PERIOD_SECONDS = 3.8
+    FLOAT_AMPLITUDE_RATIO = 0.028
 
     clicked = pyqtSignal()
     drag_started = pyqtSignal()
@@ -1089,6 +1093,15 @@ class PetWindow(QWidget):
         self._scaled_image: QPixmap | None = None
         self._locked = False
         self._squash = 0.0
+        self._sway = 0.0
+        self._float_phase = 0.0
+        self._float_weight = 1.0
+        self._float_offset = 0.0
+        self._airborne = False
+        self._shadow_source_key: int | None = None
+        self._shadow_center_ratio = 0.5
+        self._shadow_width_ratio = 0.0
+        self._shadow_bottom_ratio = 1.0
         self._accent = QColor(ACCENT)
         self._allow_close = False
 
@@ -1115,6 +1128,36 @@ class PetWindow(QWidget):
         ):
             self._jelly_animation.setKeyValueAt(progress, squash)
 
+        self._swing_animation = QPropertyAnimation(self, b"sway", self)
+        self._swing_animation.setDuration(720)
+        self._swing_animation.setEasingCurve(QEasingCurve.Type.InOutSine)
+        for progress, angle in (
+            (0.0, 0.0),
+            (0.18, self.SWAY_DEGREES),
+            (0.42, -self.SWAY_DEGREES * 0.75),
+            (0.64, self.SWAY_DEGREES * 0.45),
+            (0.82, -self.SWAY_DEGREES * 0.22),
+            (1.0, 0.0),
+        ):
+            self._swing_animation.setKeyValueAt(progress, angle)
+
+        self._drag_sway_animation = QPropertyAnimation(self, b"sway", self)
+        self._drag_sway_animation.setDuration(960)
+        self._drag_sway_animation.setLoopCount(-1)
+        self._drag_sway_animation.setEasingCurve(QEasingCurve.Type.InOutSine)
+        for progress, angle in (
+            (0.0, 0.0),
+            (0.25, self.SWAY_DEGREES),
+            (0.5, 0.0),
+            (0.75, -self.SWAY_DEGREES),
+            (1.0, 0.0),
+        ):
+            self._drag_sway_animation.setKeyValueAt(progress, angle)
+
+        self._settle_sway_animation = QPropertyAnimation(self, b"sway", self)
+        self._settle_sway_animation.setDuration(240)
+        self._settle_sway_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+
         self._ambient_hearts: list[_AmbientHeart] = []
         self._ambient_timer = QTimer(self)
         self._ambient_timer.setInterval(33)
@@ -1129,6 +1172,7 @@ class PetWindow(QWidget):
     def set_action(self, image: QPixmap) -> None:
         self._image = image if image is not None and not image.isNull() else None
         self._rescale_image()
+        self._update_shadow_metrics()
         self.update()
 
     @pyqtProperty(float)
@@ -1140,12 +1184,55 @@ class PetWindow(QWidget):
         self._squash = float(value)
         self.update()
 
+    @pyqtProperty(float)
+    def sway(self) -> float:
+        return self._sway
+
+    @sway.setter
+    def sway(self, value: float) -> None:
+        self._sway = float(value)
+        self.update()
+
     def bounce(self) -> None:
         """Play a short squash-and-stretch reaction around the image base."""
 
         self._jelly_animation.stop()
         self.squash = 0.0
         self._jelly_animation.start()
+
+    def swing(self) -> None:
+        """Play a short metronome-like swing for a click."""
+
+        self._stop_sway_animations()
+        self.sway = 0.0
+        self._swing_animation.start()
+
+    def start_dragging_sway(self) -> None:
+        self._stop_sway_animations()
+        self.sway = 0.0
+        self._drag_sway_animation.start()
+
+    def stop_dragging_sway(self) -> None:
+        self._drag_sway_animation.stop()
+        self._swing_animation.stop()
+        if abs(self._sway) > 0.05:
+            self._settle_sway_animation.stop()
+            self._settle_sway_animation.setStartValue(self._sway)
+            self._settle_sway_animation.setEndValue(0.0)
+            self._settle_sway_animation.start()
+        else:
+            self.sway = 0.0
+
+    def _stop_sway_animations(self) -> None:
+        self._swing_animation.stop()
+        self._drag_sway_animation.stop()
+        self._settle_sway_animation.stop()
+
+    def set_airborne(self, airborne: bool) -> None:
+        self._airborne = bool(airborne)
+
+    def _float_amplitude(self) -> float:
+        return max(3.0, self.width() * self.FLOAT_AMPLITUDE_RATIO)
 
     def set_scale(self, scale: float) -> None:
         scale = max(0.55, min(1.7, float(scale)))
@@ -1186,6 +1273,8 @@ class PetWindow(QWidget):
             self._ambient_timer.start()
 
     def hideEvent(self, event) -> None:
+        self._stop_sway_animations()
+        self.sway = 0.0
         self._ambient_timer.stop()
         super().hideEvent(event)
 
@@ -1249,7 +1338,143 @@ class PetWindow(QWidget):
         if self._ambient_spawn_in <= 0.0:
             self._ambient_hearts.append(self._new_ambient_heart())
             self._ambient_spawn_in = self._rng.uniform(0.4, 0.95)
+        self._float_phase = (
+            self._float_phase + delta * math.tau / self.FLOAT_PERIOD_SECONDS
+        ) % math.tau
+        target_weight = 0.0 if self._dragging or self._airborne else 1.0
+        self._float_weight += (target_weight - self._float_weight) * 0.14
+        amplitude = self._float_amplitude()
+        self._float_offset = (
+            -amplitude
+            * 0.5
+            * (1.0 - math.cos(self._float_phase))
+            * self._float_weight
+        )
         self.update()
+
+    def _update_shadow_metrics(self) -> None:
+        if self._image is None or self._image.isNull():
+            self._shadow_source_key = None
+            self._shadow_width_ratio = 0.0
+            return
+        source_key = id(self._image)
+        if source_key == self._shadow_source_key:
+            return
+        self._shadow_source_key = source_key
+
+        image = self._image.toImage().convertToFormat(QImage.Format.Format_RGBA8888)
+        width, height = image.width(), image.height()
+        if width <= 0 or height <= 0:
+            self._shadow_width_ratio = 0.0
+            return
+        pointer = image.constBits()
+        pointer.setsize(image.sizeInBytes())
+        data = bytes(pointer)
+        stride = image.bytesPerLine()
+        threshold = 64
+
+        min_x, min_y = width, height
+        max_x = max_y = -1
+        for y in range(height):
+            start = y * stride
+            alphas = data[start : start + width * 4][3::4]
+            if max(alphas) <= threshold:
+                continue
+            if min_y == height:
+                min_y = y
+            max_y = y
+            first = next(index for index, alpha in enumerate(alphas) if alpha > threshold)
+            last = (
+                width
+                - 1
+                - next(
+                    index for index, alpha in enumerate(reversed(alphas)) if alpha > threshold
+                )
+            )
+            min_x = min(min_x, first)
+            max_x = max(max_x, last)
+
+        if max_y < 0:
+            self._shadow_width_ratio = 0.0
+            return
+
+        bbox_width = max_x - min_x + 1
+        bbox_height = max_y - min_y + 1
+        band_height = max(4, round(bbox_height * 0.18))
+        band_top = max(min_y, max_y - band_height + 1)
+        band_min_x, band_max_x = width, -1
+        for y in range(band_top, max_y + 1):
+            start = y * stride
+            alphas = data[start : start + width * 4][3::4]
+            if max(alphas) <= threshold:
+                continue
+            first = next(index for index, alpha in enumerate(alphas) if alpha > threshold)
+            last = (
+                width
+                - 1
+                - next(
+                    index for index, alpha in enumerate(reversed(alphas)) if alpha > threshold
+                )
+            )
+            band_min_x = min(band_min_x, first)
+            band_max_x = max(band_max_x, last)
+        if band_max_x < 0:
+            band_min_x, band_max_x = min_x, max_x
+        band_width = band_max_x - band_min_x + 1
+
+        # 横躺、趴卧等横向占比更高的动作，阴影也要跟着更宽。
+        footprint_width = float(band_width)
+        center_x = (band_min_x + band_max_x + 1) / 2.0
+        if bbox_width > bbox_height * 1.25:
+            wide_width = bbox_width * 0.85
+            if wide_width > footprint_width:
+                footprint_width = wide_width
+                center_x = (min_x + max_x + 1) / 2.0
+
+        self._shadow_center_ratio = max(0.0, min(1.0, center_x / width))
+        self._shadow_width_ratio = min(1.0, footprint_width * 1.28 / width)
+        self._shadow_bottom_ratio = min(1.0, (max_y + 1) / height)
+
+    def _paint_shadow(self, painter: QPainter) -> None:
+        if (
+            self._shadow_width_ratio <= 0.0
+            or self._scaled_image is None
+            or self._scaled_image.isNull()
+        ):
+            return
+        image_width = self._scaled_image.width()
+        image_height = self._scaled_image.height()
+        base_x = (self.width() - image_width) / 2.0
+        base_y = (self.height() - image_height) / 2.0
+        lift = max(
+            0.0,
+            min(1.0, -self._float_offset / max(1.0, self._float_amplitude())),
+        )
+        shadow_width = self._shadow_width_ratio * image_width * (1.0 - 0.22 * lift)
+        if shadow_width < 4.0:
+            return
+        shadow_height = max(8.0, min(30.0, shadow_width * 0.22)) * (1.0 - 0.14 * lift)
+        center_x = base_x + self._shadow_center_ratio * image_width
+        baseline = base_y + self._shadow_bottom_ratio * image_height
+        center_y = min(
+            baseline - shadow_height * 0.05,
+            self.height() - shadow_height * 0.35 - 1.0,
+        )
+        alpha = round(140 * (1.0 - 0.38 * lift))
+        if alpha <= 0:
+            return
+
+        gradient = QRadialGradient(QPointF(0.0, 0.0), 1.0)
+        gradient.setColorAt(0.0, QColor(6, 3, 12, alpha))
+        gradient.setColorAt(0.58, QColor(6, 3, 12, round(alpha * 0.45)))
+        gradient.setColorAt(1.0, QColor(6, 3, 12, 0))
+        painter.save()
+        painter.translate(center_x, center_y)
+        painter.scale(shadow_width / 2.0, shadow_height / 2.0)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QBrush(gradient))
+        painter.drawEllipse(QPointF(0.0, 0.0), 1.0, 1.0)
+        painter.restore()
 
     def celebrate(self, kind: str = "hearts", count: int | None = None) -> None:
         if kind == "hearts":
@@ -1412,16 +1637,23 @@ class PetWindow(QWidget):
             painter.drawPath(heart_path(heart.x, heart.y, heart.size))
             painter.restore()
 
+        self._paint_shadow(painter)
+
         if self._scaled_image is not None and not self._scaled_image.isNull():
             x = (self.width() - self._scaled_image.width()) / 2.0
             y = (self.height() - self._scaled_image.height()) / 2.0
-            if abs(self._squash) > 1e-4:
+            if (
+                abs(self._squash) > 1e-4
+                or abs(self._sway) > 1e-2
+                or abs(self._float_offset) > 1e-2
+            ):
                 scale_x = 1.0 + 0.06 * self._squash
                 scale_y = 1.0 - 0.08 * self._squash
                 anchor_x = self.width() / 2.0
-                anchor_y = y + self._scaled_image.height()
+                anchor_y = y + self._scaled_image.height() + self._float_offset
                 painter.save()
                 painter.translate(anchor_x, anchor_y)
+                painter.rotate(self._sway)
                 painter.scale(scale_x, scale_y)
                 painter.drawPixmap(
                     QPointF(

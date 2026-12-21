@@ -147,6 +147,7 @@ class PetController(QObject):
         self._action_interval_seconds = self._load_action_interval_seconds()
         self._always_on_top = self._setting_bool("always_on_top", True)
         self._locked = self._setting_bool("locked", False)
+        self._drop_to_bottom = self._setting_bool("drop_to_bottom", True)
 
         self._focus_minutes = max(1, min(180, self._setting_int("focus_minutes", 25)))
         self._short_break_minutes = max(1, min(60, self._setting_int("short_break_minutes", 5)))
@@ -671,6 +672,7 @@ class PetController(QObject):
         self.pet.celebrate("hearts")
         self._say(event="click")
         self._show_default_action()
+        self.pet.swing()
         self.pet.bounce()
 
     def _feed_pet(self) -> None:
@@ -699,12 +701,22 @@ class PetController(QObject):
     def _on_drag_started(self) -> None:
         self._dragging = True
         self._stop_drop_animation()
+        self.pet.start_dragging_sway()
         self._show_default_action(schedule=False)
         self._say(event=self._drag_phrase_event("pickup"))
 
     def _on_drag_finished(self) -> None:
         self._dragging = False
-        self._start_drop_animation()
+        self.pet.stop_dragging_sway()
+        if self._drop_to_bottom:
+            self._start_drop_animation()
+            return
+        self.pet.set_airborne(False)
+        self._clamp_pet_position()
+        self._save_position()
+        self._show_default_action()
+        self.pet.bounce()
+        self._say(event=self._drag_phrase_event("drop"))
 
     def _drag_phrase_event(self, event: str) -> str:
         """Prefer the new pickup/drop events, falling back to legacy drag."""
@@ -723,14 +735,17 @@ class PetController(QObject):
         if group is not None:
             group.stop()
             group.deleteLater()
+        self.pet.set_airborne(False)
         if snap and target is not None:
             self.pet.move(target)
             self._save_position()
 
     def _start_drop_animation(self) -> None:
         self._stop_drop_animation()
+        self.pet.set_airborne(True)
         screen = self._available_screen_for_pet()
         if screen is None:
+            self.pet.set_airborne(False)
             self._clamp_pet_position()
             self._save_position()
             self._show_default_action()
@@ -803,6 +818,7 @@ class PetController(QObject):
         group = self._drop_animation
         if group is None:
             return
+        self.pet.set_airborne(False)
         self._drop_animation = None
         self._drop_target = None
         if group is not None:
@@ -1281,6 +1297,7 @@ class PetController(QObject):
             "action_interval_seconds": self._action_interval_seconds,
             "always_on_top": self._always_on_top,
             "locked": self._locked,
+            "drop_to_bottom": self._drop_to_bottom,
         }
 
     def _on_setting_changed(self, key: str, value: object) -> None:
@@ -1306,6 +1323,9 @@ class PetController(QObject):
             self._locked = bool(value)
             self.settings.setValue("locked", self._locked)
             self.pet.set_locked(self._locked)
+        elif key == "drop_to_bottom":
+            self._drop_to_bottom = bool(value)
+            self.settings.setValue("drop_to_bottom", self._drop_to_bottom)
         self.panel.set_pet_settings(self._settings_snapshot())
 
     def _set_scale(self, scale: float) -> None:

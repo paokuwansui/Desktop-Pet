@@ -992,6 +992,16 @@ class SettingsPage(QWidget):
             lambda checked: self.setting_changed.emit("locked", checked)
         )
         pet_layout.addWidget(self.lock_row)
+
+        self.drop_to_bottom_row = ToggleRow(
+            "拖拽后落到底部",
+            "开启后，松开鼠标会落到当前屏幕底部并弹一下；关闭后，停在松开的位置",
+            True,
+        )
+        self.drop_to_bottom_row.toggled.connect(
+            lambda checked: self.setting_changed.emit("drop_to_bottom", checked)
+        )
+        pet_layout.addWidget(self.drop_to_bottom_row)
         layout.addWidget(pet_card)
 
         maintenance_card = card("card")
@@ -1131,3 +1141,4 @@ class SettingsPage(QWidget):
         self.duration_row.set_value(action_interval)
         self.on_top_row.set_checked(bool(settings.get("always_on_top", True)))
         self.lock_row.set_checked(bool(settings.get("locked", False)))
+        self.drop_to_bottom_row.set_checked(bool(settings.get("drop_to_bottom", True)))
