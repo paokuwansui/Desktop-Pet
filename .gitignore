@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+tests/tmp*/
+tools/previews/
+tools/_preview_tmp/
+tools/_remover_preview/
+tools/_preview_assets/
+tools/_*.png

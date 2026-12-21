@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import random
 import sys
 import time
@@ -37,8 +38,11 @@ from PyQt6.QtWidgets import QApplication, QFileDialog, QMenu, QSystemTrayIcon
 
 from .assets import (
     DEFAULT_ACTION_INTERVAL_SECONDS,
+    DEFAULT_INERTIA_LOSS,
     MAX_ACTION_INTERVAL_SECONDS,
+    MAX_INERTIA_LOSS,
     MIN_ACTION_INTERVAL_SECONDS,
+    MIN_INERTIA_LOSS,
     Character,
     characters_directory,
     load_characters,
@@ -57,6 +61,14 @@ APP_DIR = Path(__file__).resolve().parent.parent
 PAUSE_DRAG_DISTANCE = 6
 ACTION_INTERVAL_SETTINGS_VERSION = 2
 LEGACY_DEFAULT_ACTION_INTERVAL_SECONDS = 10
+INERTIA_TICK_MS = 16
+INERTIA_MIN_START_SPEED = 160.0
+INERTIA_MAX_SPEED = 2400.0
+INERTIA_STOP_SPEED = 80.0
+INERTIA_BOUNCE = 0.86
+INERTIA_GRAVITY = 1600.0
+INERTIA_FLOOR_BOUNCE = 0.55
+INERTIA_FLOOR_SETTLE_SPEED = 85.0
 
 
 class PetController(QObject):
@@ -90,6 +102,13 @@ class PetController(QObject):
         self._dragging = False
         self._drop_animation: QSequentialAnimationGroup | None = None
         self._drop_target: QPoint | None = None
+        self._inertia_timer: QTimer | None = None
+        self._inertia_active = False
+        self._inertia_vx = 0.0
+        self._inertia_vy = 0.0
+        self._inertia_last_tick = 0.0
+        self._inertia_screen = QRect()
+        self._inertia_resting = False
         self._focus_config_editable: bool | None = None
         self._first_run = not self.settings.contains("has_launched")
         self._quitting = False
@@ -148,6 +167,14 @@ class PetController(QObject):
         self._always_on_top = self._setting_bool("always_on_top", True)
         self._locked = self._setting_bool("locked", False)
         self._drop_to_bottom = self._setting_bool("drop_to_bottom", True)
+        self._drag_inertia = self._setting_bool("drag_inertia", True)
+        self._inertia_loss = max(
+            MIN_INERTIA_LOSS,
+            min(
+                MAX_INERTIA_LOSS,
+                self._setting_int("inertia_loss", DEFAULT_INERTIA_LOSS),
+            ),
+        )
 
         self._focus_minutes = max(1, min(180, self._setting_int("focus_minutes", 25)))
         self._short_break_minutes = max(1, min(60, self._setting_int("short_break_minutes", 5)))
@@ -414,6 +441,10 @@ class PetController(QObject):
         self._stopwatch_timer = QTimer(self)
         self._stopwatch_timer.setInterval(30)
         self._stopwatch_timer.timeout.connect(self._on_stopwatch_tick)
+
+        self._inertia_timer = QTimer(self)
+        self._inertia_timer.setInterval(INERTIA_TICK_MS)
+        self._inertia_timer.timeout.connect(self._advance_inertia)
 
         self._startup_greeting_timer = QTimer(self)
         self._startup_greeting_timer.setSingleShot(True)
@@ -701,13 +732,16 @@ class PetController(QObject):
     def _on_drag_started(self) -> None:
         self._dragging = True
         self._stop_drop_animation()
+        self._cancel_inertia()
         self.pet.start_dragging_sway()
         self._show_default_action(schedule=False)
         self._say(event=self._drag_phrase_event("pickup"))
 
-    def _on_drag_finished(self) -> None:
+    def _on_drag_finished(self, velocity_x: float = 0.0, velocity_y: float = 0.0) -> None:
         self._dragging = False
         self.pet.stop_dragging_sway()
+        if self._drag_inertia and self._start_inertia(velocity_x, velocity_y):
+            return
         if self._drop_to_bottom:
             self._start_drop_animation()
             return
@@ -726,6 +760,104 @@ class PetController(QObject):
         if self.character.event_phrases.get("drag"):
             return "drag"
         return event
+
+    def _start_inertia(self, velocity_x: float, velocity_y: float) -> bool:
+        speed = math.hypot(velocity_x, velocity_y)
+        if speed < INERTIA_MIN_START_SPEED:
+            return False
+        screen = self._available_screen_for_pet()
+        if screen is None:
+            return False
+        self._cancel_inertia()
+        if speed > INERTIA_MAX_SPEED:
+            scale = INERTIA_MAX_SPEED / speed
+            velocity_x *= scale
+            velocity_y *= scale
+        self._inertia_vx = float(velocity_x)
+        self._inertia_vy = float(velocity_y)
+        self._inertia_screen = screen.availableGeometry()
+        self._inertia_last_tick = time.monotonic()
+        self._inertia_active = True
+        self._inertia_resting = False
+        self.pet.set_airborne(True)
+        self._inertia_timer.start()
+        return True
+
+    def _cancel_inertia(self) -> None:
+        if self._inertia_timer is not None:
+            self._inertia_timer.stop()
+        self._inertia_active = False
+        self._inertia_vx = 0.0
+        self._inertia_vy = 0.0
+        self._inertia_resting = False
+        self.pet.set_airborne(False)
+
+    def _advance_inertia(self) -> None:
+        if not self._inertia_active or self._inertia_timer is None:
+            return
+        now = time.monotonic()
+        elapsed = max(0.001, min(0.05, now - self._inertia_last_tick))
+        self._inertia_last_tick = now
+        retention = (1.0 - self._inertia_loss / 100.0) ** elapsed
+        self._inertia_vx *= retention
+        self._inertia_vy *= retention
+        gravity_mode = self._drop_to_bottom
+        if gravity_mode:
+            if not self._inertia_resting:
+                self._inertia_vy += INERTIA_GRAVITY * elapsed
+        else:
+            self._inertia_resting = False
+
+        position = self.pet.pos()
+        x = position.x() + self._inertia_vx * elapsed
+        y = position.y() + self._inertia_vy * elapsed
+        area = self._inertia_screen
+        min_x = area.left()
+        max_x = max(area.left(), area.right() - self.pet.width() + 1)
+        min_y = area.top()
+        max_y = max(area.top(), area.bottom() - self.pet.height() + 1)
+        if x < min_x:
+            x = float(min_x)
+            self._inertia_vx = abs(self._inertia_vx) * INERTIA_BOUNCE
+        elif x > max_x:
+            x = float(max_x)
+            self._inertia_vx = -abs(self._inertia_vx) * INERTIA_BOUNCE
+        if y < min_y:
+            y = float(min_y)
+            self._inertia_vy = abs(self._inertia_vy) * INERTIA_BOUNCE
+            self._inertia_resting = False
+        elif y > max_y:
+            y = float(max_y)
+            if gravity_mode:
+                if abs(self._inertia_vy) * INERTIA_FLOOR_BOUNCE < INERTIA_FLOOR_SETTLE_SPEED:
+                    self._inertia_vy = 0.0
+                    self._inertia_resting = True
+                else:
+                    self._inertia_vy = (
+                        -abs(self._inertia_vy) * INERTIA_FLOOR_BOUNCE
+                    )
+                    self._inertia_resting = False
+            else:
+                self._inertia_vy = -abs(self._inertia_vy) * INERTIA_BOUNCE
+        self.pet.move(round(x), round(y))
+
+        if self._inertia_resting:
+            if abs(self._inertia_vx) < INERTIA_STOP_SPEED:
+                self._finish_inertia()
+        elif not gravity_mode and (
+            math.hypot(self._inertia_vx, self._inertia_vy) < INERTIA_STOP_SPEED
+        ):
+            self._finish_inertia()
+
+    def _finish_inertia(self) -> None:
+        if not self._inertia_active:
+            return
+        self._cancel_inertia()
+        self._clamp_pet_position()
+        self._save_position()
+        self._show_default_action()
+        self.pet.bounce()
+        self._say(event=self._drag_phrase_event("drop"))
 
     def _stop_drop_animation(self, *, snap: bool = False) -> None:
         group = self._drop_animation
@@ -915,6 +1047,8 @@ class PetController(QObject):
         menu.addSeparator()
         for text, key, value in (
             ("始终置顶", "always_on_top", self._always_on_top),
+            ("拖拽后落到底部", "drop_to_bottom", self._drop_to_bottom),
+            ("拖拽惯性", "drag_inertia", self._drag_inertia),
             ("锁定位置", "locked", self._locked),
         ):
             action = menu.addAction(text)
@@ -975,6 +1109,9 @@ class PetController(QObject):
         if self._tray is None:
             return
         self._stop_drop_animation(snap=True)
+        self._cancel_inertia()
+        self._clamp_pet_position()
+        self._save_position()
         self._action_timer.stop()
         self.bubble.dismiss()
         self.pet.hide()
@@ -992,6 +1129,7 @@ class PetController(QObject):
         self._save_stats()
         self._save_hydration_state()
         self._stop_drop_animation(snap=True)
+        self._cancel_inertia()
         for state in self._vitals.values():
             state.tick()
         self._save_vitals()
@@ -1298,6 +1436,8 @@ class PetController(QObject):
             "always_on_top": self._always_on_top,
             "locked": self._locked,
             "drop_to_bottom": self._drop_to_bottom,
+            "drag_inertia": self._drag_inertia,
+            "inertia_loss": self._inertia_loss,
         }
 
     def _on_setting_changed(self, key: str, value: object) -> None:
@@ -1326,6 +1466,18 @@ class PetController(QObject):
         elif key == "drop_to_bottom":
             self._drop_to_bottom = bool(value)
             self.settings.setValue("drop_to_bottom", self._drop_to_bottom)
+            if not self._drop_to_bottom:
+                self._inertia_resting = False
+        elif key == "drag_inertia":
+            self._drag_inertia = bool(value)
+            self.settings.setValue("drag_inertia", self._drag_inertia)
+            if not self._drag_inertia and self._inertia_active:
+                self._finish_inertia()
+        elif key == "inertia_loss":
+            self._inertia_loss = round(
+                self._clamp(float(value), MIN_INERTIA_LOSS, MAX_INERTIA_LOSS)
+            )
+            self.settings.setValue("inertia_loss", self._inertia_loss)
         self.panel.set_pet_settings(self._settings_snapshot())
 
     def _set_scale(self, scale: float) -> None:

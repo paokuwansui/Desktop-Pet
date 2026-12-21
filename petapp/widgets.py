@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import random
+import time
 from dataclasses import dataclass
 
 from PyQt6.QtCore import (
@@ -1067,7 +1068,7 @@ class PetWindow(QWidget):
 
     clicked = pyqtSignal()
     drag_started = pyqtSignal()
-    drag_finished = pyqtSignal()
+    drag_finished = pyqtSignal(float, float)
     moved = pyqtSignal()
     menu_requested = pyqtSignal(QPoint)
     zoom_requested = pyqtSignal(int)
@@ -1109,6 +1110,7 @@ class PetWindow(QWidget):
         self._dragging = False
         self._press_global = QPoint()
         self._drag_offset = QPoint()
+        self._drag_samples: list[tuple[float, QPointF]] = []
 
         self._particles: list[_Particle] = []
         self._particle_timer = QTimer(self)
@@ -1558,6 +1560,7 @@ class PetWindow(QWidget):
             self._dragging = False
             self._press_global = event.globalPosition().toPoint()
             self._drag_offset = self._press_global - self.frameGeometry().topLeft()
+            self._drag_samples = [(time.monotonic(), event.globalPosition())]
             event.accept()
             return
         super().mousePressEvent(event)
@@ -1567,6 +1570,13 @@ class PetWindow(QWidget):
             super().mouseMoveEvent(event)
             return
         current = event.globalPosition().toPoint()
+        if not self._locked:
+            now = time.monotonic()
+            self._drag_samples.append((now, QPointF(current)))
+            cutoff = now - 0.16
+            self._drag_samples = [
+                sample for sample in self._drag_samples if sample[0] >= cutoff
+            ]
         if not self._dragging:
             if (current - self._press_global).manhattanLength() < max(6, QApplication.startDragDistance()):
                 event.accept()
@@ -1578,16 +1588,35 @@ class PetWindow(QWidget):
             self.move(current - self._drag_offset)
         event.accept()
 
+    def _release_velocity(self) -> QPointF:
+        now = time.monotonic()
+        samples = [
+            sample for sample in self._drag_samples if now - sample[0] <= 0.16
+        ]
+        if len(samples) < 2 or now - samples[-1][0] > 0.12:
+            return QPointF(0.0, 0.0)
+        first_time, first_position = samples[0]
+        last_time, last_position = samples[-1]
+        elapsed = last_time - first_time
+        if elapsed <= 0.005:
+            return QPointF(0.0, 0.0)
+        return QPointF(
+            (last_position.x() - first_position.x()) / elapsed,
+            (last_position.y() - first_position.y()) / elapsed,
+        )
+
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
         if event.button() != Qt.MouseButton.LeftButton or not self._pressed:
             super().mouseReleaseEvent(event)
             return
         was_dragging = self._dragging
+        velocity = self._release_velocity() if was_dragging else QPointF(0.0, 0.0)
         self._pressed = False
         self._dragging = False
+        self._drag_samples = []
         self._finish_drag_preview()
         if was_dragging:
-            self.drag_finished.emit()
+            self.drag_finished.emit(velocity.x(), velocity.y())
         else:
             self.clicked.emit()
         event.accept()

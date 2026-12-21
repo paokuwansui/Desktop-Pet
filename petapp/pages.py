@@ -30,8 +30,11 @@ from PyQt6.QtWidgets import (
 
 from .assets import (
     DEFAULT_ACTION_INTERVAL_SECONDS,
+    DEFAULT_INERTIA_LOSS,
     MAX_ACTION_INTERVAL_SECONDS,
+    MAX_INERTIA_LOSS,
     MIN_ACTION_INTERVAL_SECONDS,
+    MIN_INERTIA_LOSS,
     Character,
 )
 from .services import (
@@ -1002,6 +1005,31 @@ class SettingsPage(QWidget):
             lambda checked: self.setting_changed.emit("drop_to_bottom", checked)
         )
         pet_layout.addWidget(self.drop_to_bottom_row)
+
+        self.drag_inertia_row = ToggleRow(
+            "拖拽惯性",
+            "开启后，快速松手会沿拖动方向飞出；同时开启「拖拽后落到底部」时会受重力影响，呈抛物线落到底部",
+            True,
+        )
+        self.drag_inertia_row.toggled.connect(
+            lambda checked: self.setting_changed.emit("drag_inertia", checked)
+        )
+        pet_layout.addWidget(self.drag_inertia_row)
+
+        self.inertia_loss_row = SliderRow(
+            "速度损失",
+            MIN_INERTIA_LOSS,
+            MAX_INERTIA_LOSS,
+            DEFAULT_INERTIA_LOSS,
+            lambda value: f"{value}% / 秒",
+        )
+        inertia_tip = "每秒损失的速度比例；数值越大，惯性减速越快"
+        self.inertia_loss_row.setToolTip(inertia_tip)
+        self.inertia_loss_row.slider.setToolTip(inertia_tip)
+        self.inertia_loss_row.value_changed.connect(
+            lambda value: self.setting_changed.emit("inertia_loss", value)
+        )
+        pet_layout.addWidget(self.inertia_loss_row)
         layout.addWidget(pet_card)
 
         maintenance_card = card("card")
@@ -1142,3 +1170,8 @@ class SettingsPage(QWidget):
         self.on_top_row.set_checked(bool(settings.get("always_on_top", True)))
         self.lock_row.set_checked(bool(settings.get("locked", False)))
         self.drop_to_bottom_row.set_checked(bool(settings.get("drop_to_bottom", True)))
+        self.drag_inertia_row.set_checked(bool(settings.get("drag_inertia", True)))
+        self.inertia_loss_row.set_value(
+            int(settings.get("inertia_loss", DEFAULT_INERTIA_LOSS))
+        )
+        self.inertia_loss_row.setEnabled(bool(settings.get("drag_inertia", True)))
