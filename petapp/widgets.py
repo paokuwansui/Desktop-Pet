@@ -1065,6 +1065,7 @@ class PetWindow(QWidget):
     SWAY_DEGREES = 5.0
     FLOAT_PERIOD_SECONDS = 3.8
     FLOAT_AMPLITUDE_RATIO = 0.028
+    FLOAT_TICK_MS = 16
 
     clicked = pyqtSignal()
     drag_started = pyqtSignal()
@@ -1165,6 +1166,11 @@ class PetWindow(QWidget):
         self._ambient_timer.setInterval(33)
         self._ambient_timer.timeout.connect(self._advance_ambient_hearts)
         self._ambient_spawn_in = 0.0
+        self._float_timer = QTimer(self)
+        self._float_timer.setInterval(self.FLOAT_TICK_MS)
+        self._float_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._float_timer.timeout.connect(self._advance_float)
+        self._float_last_tick = time.monotonic()
 
         self.setFixedSize(self.BASE_SIZE, self.BASE_SIZE)
 
@@ -1273,11 +1279,15 @@ class PetWindow(QWidget):
         self._seed_ambient_hearts()
         if not self._ambient_timer.isActive():
             self._ambient_timer.start()
+        self._float_last_tick = time.monotonic()
+        if not self._float_timer.isActive():
+            self._float_timer.start()
 
     def hideEvent(self, event) -> None:
         self._stop_sway_animations()
         self.sway = 0.0
         self._ambient_timer.stop()
+        self._float_timer.stop()
         super().hideEvent(event)
 
     def _rescale_image(self) -> None:
@@ -1340,11 +1350,19 @@ class PetWindow(QWidget):
         if self._ambient_spawn_in <= 0.0:
             self._ambient_hearts.append(self._new_ambient_heart())
             self._ambient_spawn_in = self._rng.uniform(0.4, 0.95)
+        if not self._float_timer.isActive():
+            self.update()
+
+    def _advance_float(self) -> None:
+        now = time.monotonic()
+        elapsed = max(0.001, min(0.05, now - self._float_last_tick))
+        self._float_last_tick = now
         self._float_phase = (
-            self._float_phase + delta * math.tau / self.FLOAT_PERIOD_SECONDS
+            self._float_phase + elapsed * math.tau / self.FLOAT_PERIOD_SECONDS
         ) % math.tau
         target_weight = 0.0 if self._dragging or self._airborne else 1.0
-        self._float_weight += (target_weight - self._float_weight) * 0.14
+        blend = 1.0 - math.exp(-elapsed / 0.22)
+        self._float_weight += (target_weight - self._float_weight) * blend
         amplitude = self._float_amplitude()
         self._float_offset = (
             -amplitude
